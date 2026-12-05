@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { BadgeCheck, Camera, CreditCard, Calendar, ShieldCheck, ChevronDown, AlertCircle } from "lucide-react";
+import { BadgeCheck, Camera, CreditCard, Calendar, ShieldCheck, ChevronDown, AlertCircle, LifeBuoy, MailCheck } from "lucide-react";
 import { Dialog } from "@/components/ui/Dialog";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
@@ -14,9 +14,11 @@ import {
   useBvnSelfieCheck,
   useNinSubmit,
   useNinSelfie,
+  useRequestLivenessHelp,
 } from "@/api/kyc/hooks";
 import { clearKycProgress } from "@/lib/kyc-progress";
 import { isKycDeclined, isKycFull, isKycUnderReview } from "@/lib/kyc-gate";
+import { APP_VERSION } from "@/lib/app-version";
 import { KycStatusNotice } from "./KycStatusNotice";
 
 // Figma's identity frames — verification as three stacked modals over the page the user is
@@ -42,7 +44,11 @@ import { KycStatusNotice } from "./KycStatusNotice";
 // "review" is not a step the user walks through — it's a terminal notice for the two states
 // that the form cannot move: already submitted and waiting on an officer, or declined by one.
 // See `isKycActionable` in lib/kyc-gate for why re-running the form there is a loop.
-type Stage = "id" | "face" | "done" | "review";
+//
+// "locked" and "help-sent" are the liveness escape route (backend, 2026-12-05): after 5 failed
+// selfies in a row the backend refuses the selfie, and the person asks Attend support for help
+// instead. Support verifies them on a video call or in person. BVN mode only.
+type Stage = "id" | "face" | "done" | "review" | "locked" | "help-sent";
 type Mode = "bvn" | "nin";
 
 // The capture is downscaled before encoding — a modern phone camera is 8-12MP, which is a
@@ -55,6 +61,9 @@ const OVAL_H = 272;
 
 const SERVICE_DOWN = "The verification service is down right now. Please try again shortly.";
 
+// Backend's wording for both the 423 on the selfie and the 403 on RSVP (2026-12-05).
+const LOCKED_COPY = "Too many failed attempts. Tap Get help and Attend support will contact you.";
+
 export function VerifyIdentitySheet({
   open,
   onClose,
@@ -64,6 +73,9 @@ export function VerifyIdentitySheet({
   mode = "bvn",
   contextLabel,
   dismissLabel = "Close",
+  eventId,
+  selfieRequired = true,
+  livenessLocked = false,
 }: {
   open: boolean;
   /** The sheet is closing. Fires on every close, including after a successful verification. */
@@ -86,6 +98,18 @@ export function VerifyIdentitySheet({
   /** Label for the notice's dismiss button. A host that navigates away on dismiss should say
    *  where it goes ("Back to AGMs") rather than leaving the move unannounced. */
   dismissLabel?: string;
+  /** The AGM this is for. Sent with the selfie and with Get help, so Attend support knows which
+   *  meeting the person was trying to join. */
+  eventId?: string;
+  /**
+   * BVN mode: whether the selfie is part of this check. False when the organiser switched it off
+   * for this AGM (or the person already satisfied it here) — the BVN alone is then enough, and
+   * the sheet finishes after it. See `eventWantsSelfie` in lib/kyc-gate.
+   */
+  selfieRequired?: boolean;
+  /** The event says the selfie is locked. The account status says so too once fresh; either is
+   *  enough to skip the camera and offer Get help. */
+  livenessLocked?: boolean;
 }) {
   const isNin = mode === "nin";
   const idLabel = isNin ? "NIN" : "BVN";
@@ -102,6 +126,15 @@ export function VerifyIdentitySheet({
   const ninVerified = !!kyc?.ninVerified;
   // Review / declined are BVN-only states — an officer never reviews a NIN.
   const settled = !isNin && (isKycUnderReview(kyc) || isKycDeclined(kyc));
+  const locked = !isNin && (livenessLocked || kyc?.livenessStatus === "LOCKED");
+  // Passed the selfie, or Attend support verified them: either way the selfie is done, even
+  // though support leaves `kycStatus` at BASIC_KYC.
+  const livenessVerified = kyc?.livenessStatus === "VERIFIED";
+  // BVN mode is through when FULL_KYC, or when the BVN is on file and this event either doesn't
+  // want the selfie or the selfie is already done.
+  const bvnModeDone = isKycFull(kyc) || (step1Done && (!selfieRequired || livenessVerified));
+  // Where to go once the BVN is on file.
+  const afterBvn = (): Stage => (!selfieRequired || livenessVerified ? "done" : locked ? "locked" : "face");
 
   const [stage, setStage] = useState<Stage>("id");
   const [idNumber, setIdNumber] = useState("");
@@ -111,6 +144,9 @@ export function VerifyIdentitySheet({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  // Set after a selfie fails, so the face stage can offer Get help without waiting for the lock.
+  const [selfieFailed, setSelfieFailed] = useState(false);
+  const [helpRequestedAt, setHelpRequestedAt] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -122,6 +158,7 @@ export function VerifyIdentitySheet({
   const { mutate: submitStep3 } = useKycStep3();
   const { mutate: submitNin, isPending: ninPending } = useNinSubmit();
   const { mutate: ninSelfieCheck } = useNinSelfie();
+  const { mutate: requestHelp, isPending: helpPending } = useRequestLivenessHelp();
 
   // Both numbers are 11 digits. Both modes need the consent box ticked; BVN also needs a DOB.
   const isIdValid = /^\d{11}$/.test(idNumber);
@@ -153,9 +190,10 @@ export function VerifyIdentitySheet({
     // because for those the form has nothing left to achieve.
     if (settled) setStage("review");
     else if (isNin) setStage(ninVerified ? "done" : "id");
-    else setStage(step1Done ? "face" : "id");
+    else setStage(step1Done ? afterBvn() : "id");
     setErrorMsg(null);
-  }, [open, isNin, step1Done, settled, ninVerified]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- afterBvn reads the flags listed
+  }, [open, isNin, step1Done, settled, ninVerified, locked, selfieRequired, livenessVerified]);
 
   useEffect(() => stopCamera, []);
   useEffect(() => {
@@ -232,11 +270,12 @@ export function VerifyIdentitySheet({
       // Step 2 (CHN) is optional and has no field here, but it still has to be settled or KYC
       // never reaches "complete". A failure isn't worth blocking on — the face step is what
       // the user came for.
-      onSuccess: () => skipStep2(undefined, { onSettled: () => setStage("face") }),
+      // Then the selfie, unless this AGM has it switched off (BVN alone is enough there).
+      onSuccess: () => skipStep2(undefined, { onSettled: () => setStage(afterBvn()) }),
       onError: (err: any) => {
         const msg = err?.response?.data?.message || err?.message || "";
         if (/already.*verif/i.test(msg)) {
-          setStage("face");
+          setStage(afterBvn());
           return;
         }
         setErrorMsg(
@@ -349,14 +388,36 @@ export function VerifyIdentitySheet({
 
     const doStep3 = () =>
       submitStep3(
-        { selfieImage },
+        { selfieImage, appVersion: APP_VERSION, ...(eventId ? { eventId } : {}) },
         {
           onSuccess: () => {
             clearKycProgress();
             setSubmitting(false);
+            setSelfieFailed(false);
             setStage("done");
           },
-          onError: (err: any) => {
+          onError: async (err: any) => {
+            const status = err?.response?.status;
+            const code = err?.response?.data?.code;
+            // 5 failures in a row: the backend stops calling the provider and answers 423. No
+            // point in another photo — send them to Get help. Refetch so the count and status
+            // shown everywhere else agree.
+            if (status === 423 || code === "LIVENESS_LOCKED") {
+              await refetchKyc();
+              setSubmitting(false);
+              setErrorMsg(null);
+              setStage("locked");
+              return;
+            }
+            if (status === 503) {
+              setErrorMsg(SERVICE_DOWN);
+              setSubmitting(false);
+              return;
+            }
+            // An ordinary failure (422 LIVENESS_CHECK_FAILED). It counted, so refresh the
+            // attempts left before showing it.
+            setSelfieFailed(true);
+            await refetchKyc();
             setErrorMsg(
               err?.response?.data?.message || err?.message || "Liveness check failed. Please try again."
             );
@@ -402,6 +463,35 @@ export function VerifyIdentitySheet({
         },
       }
     );
+  }
+
+  // Get help — joins Attend support's queue. Safe to tap again (it only moves `requestedAt`).
+  function askForHelp(withEvent = true) {
+    stopCamera();
+    setCapturing(false);
+    setErrorMsg(null);
+    requestHelp(withEvent && eventId ? { eventId } : {}, {
+      onSuccess: (res) => {
+        setHelpRequestedAt(res?.data?.requestedAt ?? null);
+        setStage("help-sent");
+      },
+      onError: async (err: any) => {
+        const code = err?.response?.data?.code;
+        const status = err?.response?.status;
+        // Already verified — support got there first, or a selfie passed meanwhile.
+        if (code === "ALREADY_VERIFIED" || status === 409) {
+          await refetchKyc();
+          setStage("done");
+          return;
+        }
+        // The event id didn't resolve. The request matters more than the context: send it bare.
+        if ((code === "EVENT_NOT_FOUND" || status === 404) && withEvent && eventId) {
+          askForHelp(false);
+          return;
+        }
+        setErrorMsg(err?.response?.data?.message || "We couldn't send your request. Please try again.");
+      },
+    });
   }
 
   function close() {
@@ -470,6 +560,73 @@ export function VerifyIdentitySheet({
     );
   }
 
+  // ── Selfie locked: 5 failures in a row ──────────────────────────────────────
+  //
+  // The backend refuses the selfie now (423) without even calling the provider, so the camera is
+  // never offered here. The only way forward is Attend support, who verify the person on a video
+  // call or in person; until then every AGM that wants the selfie refuses their RSVP.
+  if (stage === "locked") {
+    return (
+      <Dialog open={open} onClose={dismiss} className="max-w-[380px]">
+        <div className="flex flex-col items-center gap-4 py-2 text-center">
+          <AlertCircle className="h-12 w-12 text-amber-500" />
+          <div>
+            <h2 className="text-lg font-semibold tracking-[-0.4px] text-foreground">
+              Face check locked
+            </h2>
+            <p className="mt-1.5 text-sm leading-relaxed tracking-[-0.14px] text-foreground/60">
+              {LOCKED_COPY}
+            </p>
+          </div>
+          {errorMsg && (
+            <div className="w-full rounded-lg border border-red-200 bg-red-50 p-3 text-left text-sm text-red-600">
+              {errorMsg}
+            </div>
+          )}
+          <Button fullWidth size="lg" loading={helpPending} onClick={() => askForHelp()}>
+            <LifeBuoy className="mr-1.5 h-4 w-4" />
+            Get help
+          </Button>
+          <Button fullWidth size="lg" variant="outline" onClick={dismiss}>
+            {dismissLabel}
+          </Button>
+        </div>
+      </Dialog>
+    );
+  }
+
+  // ── Get help sent ───────────────────────────────────────────────────────────
+  //
+  // Not verified yet — support acts later — so this closes with `dismiss`, never `finish`: the
+  // host must not replay the action it was holding (the RSVP would just be refused again).
+  if (stage === "help-sent") {
+    const when = helpRequestedAt ? new Date(helpRequestedAt) : null;
+    return (
+      <Dialog open={open} onClose={dismiss} className="max-w-[380px]">
+        <div className="flex flex-col items-center gap-4 py-2 text-center">
+          <MailCheck className="h-12 w-12 text-emerald-600" />
+          <div>
+            <h2 className="text-lg font-semibold tracking-[-0.4px] text-foreground">
+              Help is on the way
+            </h2>
+            <p className="mt-1.5 text-sm leading-relaxed tracking-[-0.14px] text-foreground/60">
+              Attend support will contact you to verify you on a video call or in person. Once
+              they have, come back and confirm your attendance.
+            </p>
+            {when && !Number.isNaN(when.getTime()) && (
+              <p className="mt-2 text-xs text-foreground/50">
+                Requested {when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+              </p>
+            )}
+          </div>
+          <Button fullWidth size="lg" onClick={dismiss}>
+            {dismissLabel === "Close" ? "Done" : dismissLabel}
+          </Button>
+        </div>
+      </Dialog>
+    );
+  }
+
   // ── Stage 3: confirmed ──────────────────────────────────────────────────────
   if (stage === "done") {
     // NIN: only claim success when the backend's own flag says so. We reach "done" in NIN mode
@@ -512,7 +669,10 @@ export function VerifyIdentitySheet({
     // review queue, or come back declined. Showing "You're Confirmed!" for those was a lie the
     // gates then contradicted by blocking the user, so defer to the notice instead. This reads
     // a status that `useKycStep3` has already refetched (it returns its invalidation promise).
-    if (!isNin && !isKycFull(kyc)) {
+    //
+    // Not FULL_KYC alone any more: a BVN on file is enough when this AGM has the selfie switched
+    // off, and Attend support's verification leaves `kycStatus` at BASIC_KYC. See `bvnModeDone`.
+    if (!isNin && !bvnModeDone) {
       return (
         <Dialog open={open} onClose={finish} className="max-w-[380px]">
           <KycStatusNotice
@@ -609,6 +769,30 @@ export function VerifyIdentitySheet({
                 ? "Tap the oval to capture"
                 : "Ensure your face is well-lit and clearly visible"}
           </p>
+
+          {/* After a failed selfie (BVN mode): how many tries are left before the lock, and a way
+              out to Attend support without waiting for it. NIN failures don't count toward the
+              lock and support doesn't handle them, so NIN mode shows neither. */}
+          {!isNin && selfieFailed && !submitting && (
+            <div className="mt-3 flex flex-col items-center gap-1.5">
+              {typeof kyc?.livenessAttemptsRemaining === "number" && (
+                <p className="text-xs text-amber-300">
+                  {kyc.livenessAttemptsRemaining === 1
+                    ? "1 attempt left"
+                    : `${kyc.livenessAttemptsRemaining} attempts left`}
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={() => askForHelp()}
+                disabled={helpPending}
+                className="inline-flex items-center gap-1 text-xs font-medium text-white underline-offset-2 hover:underline disabled:opacity-60"
+              >
+                <LifeBuoy className="h-3.5 w-3.5" />
+                {helpPending ? "Sending…" : "Can't get past this? Get help"}
+              </button>
+            </div>
+          )}
 
           {/* No "I'll do this later" here any more — NIN is a real gate now and not skippable
               (decision 2026-09-14). The AGM/BVN path never had one. */}

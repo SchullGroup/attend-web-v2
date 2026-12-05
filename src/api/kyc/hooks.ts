@@ -7,7 +7,9 @@ import {
   BvnSelfieRequest,
   NinSubmitRequest,
   NinSelfieRequest,
+  LivenessHelpRequest,
 } from "@/types";
+import { eventKeys } from "@/api/events/hooks";
 
 export const kycKeys = {
   status: ["kyc", "status"] as const,
@@ -66,7 +68,21 @@ export const useKycStep3 = () => {
     // the user came out FULL_KYC or landed in the officer review queue. Without awaiting the
     // refetch it reads the pre-submit snapshot and tells a PENDING_REVIEW user they're
     // confirmed — which is exactly the lie the gate then contradicts by blocking them.
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: kycKeys.status }),
+    //
+    // Events too: an AGM's `livenessSatisfied` / `livenessStatus` change with the selfie.
+    onSuccess: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: kycKeys.status }),
+        queryClient.invalidateQueries({ queryKey: eventKeys.all }),
+      ]),
+  });
+};
+
+// "Get help" — joins Attend support's queue. Nothing about the person's status changes until
+// support acts, so there is nothing to refetch here.
+export const useRequestLivenessHelp = () => {
+  return useMutation({
+    mutationFn: (data: LivenessHelpRequest) => kycClient.requestLivenessHelp(data),
   });
 };
 

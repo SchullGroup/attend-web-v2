@@ -46,6 +46,7 @@ import { SourceBreakdown } from "@/components/attend/SourceBreakdown";
 import { VerifyIdentitySheet } from "@/components/attend/VerifyIdentitySheet";
 import { useGetKycStatus } from "@/api/kyc/hooks";
 import { useKycGate } from "@/hooks/useKycGate";
+import { eventWantsSelfie } from "@/lib/kyc-gate";
 import Cookies from "js-cookie";
 import { SHOW_QUORUM } from "@/lib/features";
 import { useRouter } from "next/navigation";
@@ -114,9 +115,15 @@ export function LiveRoom({
   // has no ballot to gate at all. Only a signed-in AGM shareholder's own Resolution tab needs
   // this; entering as a guest or watching a non-AGM stream never fires the query.
   const { data: kycResp } = useGetKycStatus(showBallot && !isGuest);
-  const { verifyOpen, requireKyc, runPendingKycAction, closeVerify } = useKycGate(kycResp?.data);
-
   const { data: eventResp } = useGetEvent(eventId, !isGuest);
+  // The event decides what counts as verified (lib/kyc-gate `identityNeededFor`). Anyone in this
+  // room has RSVP'd, and on the current backend that RSVP already passed the AGM's check, so the
+  // ballot no longer asks for FULL_KYC — which used to lock out people whose AGM had the selfie
+  // switched off and people Attend support verified.
+  const { verifyOpen, need: bvnNeed, requireKyc, runPendingKycAction, closeVerify } = useKycGate(
+    kycResp?.data,
+    isGuest ? undefined : eventResp?.data,
+  );
   const { data: guestViewResp } = useGuestEventView(eventId, guestToken, isGuest && !!guestToken);
 
   const event = isGuest ? guestViewResp?.data : eventResp?.data;
@@ -1561,6 +1568,9 @@ export function LiveRoom({
           live={isLive}
           onClose={closeVerify}
           onVerified={runPendingKycAction}
+          eventId={eventId}
+          selfieRequired={eventWantsSelfie(isGuest ? undefined : eventResp?.data)}
+          livenessLocked={bvnNeed === "locked"}
         />
       )}
     </div>

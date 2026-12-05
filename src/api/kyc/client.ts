@@ -9,6 +9,8 @@ import {
   NinSubmitRequest,
   NinSelfieRequest,
   NinSelfieResponse,
+  LivenessHelpRequest,
+  LivenessHelpResponse,
   ApiResponse,
 } from "@/types";
 
@@ -57,7 +59,21 @@ export const kycClient = {
     return response.data;
   },
 
-  // Step 3 — liveness / selfie check
+  // "Get help" — for someone who can't pass the selfie. Puts them in Attend support's queue;
+  // support then verifies them on a video call or in person. Repeat calls within 24h only move
+  // `requestedAt`. 409 ALREADY_VERIFIED if their liveness is already done, 404 EVENT_NOT_FOUND
+  // for an unknown eventId.
+  requestLivenessHelp: async (data: LivenessHelpRequest) => {
+    const response = await apiClient.post<LivenessHelpResponse>(
+      "/api/v1/participant/kyc/liveness/help",
+      data,
+    );
+    return response.data;
+  },
+
+  // Step 3 — liveness / selfie check. Every attempt is counted: 5 failures in a row lock it,
+  // and from the 5th failure on it returns 423 LIVENESS_LOCKED without calling the provider.
+  // 422 LIVENESS_CHECK_FAILED is an ordinary failure; 503 (provider down) is never counted.
   step3: async (data: KycStep3Request) => {
     const response = await apiClient.post<ApiResponse>(
       "/api/v1/participant/kyc/step3",

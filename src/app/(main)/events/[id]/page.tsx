@@ -12,7 +12,9 @@ import {
 import {
   useGetEvent, useRsvp, useCancelRsvp, useJoinWaitlist,
   useGetSavedEvents, useSaveEvent, useUnsaveEvent, useGetPressKit, useGetQuorum, useGetStream,
+  eventKeys,
 } from "@/api/events/hooks";
+import { identityNeededFor, eventWantsSelfie } from "@/lib/kyc-gate";
 import { resolveZoomJoin } from "@/lib/zoom";
 import { toEmbedUrl } from "@/lib/utils";
 import { useGetResolutions, useSubmitQuestion, useCastVote } from "@/api/agm/hooks";
@@ -155,23 +157,36 @@ function EventDetailInner({ params }: { params: Promise<{ id: string }> }) {
   const queryClient = useQueryClient();
   // AGM (BVN) and Innovation/Launch (NIN) both read this: BVN gates AGM actions on `kycStatus`,
   // NIN gates Innovation/Launch RSVPs on `ninVerified`. One query, one cache key.
+  // `kycRequired` too: organisers can now ask for a NIN on a General Event.
   const { data: kycResp } = useGetKycStatus(
-    (mod === "AGM" || mod === "HACKATHON" || mod === "LAUNCH") && session.type === "SHAREHOLDER",
+    (mod === "AGM" || mod === "HACKATHON" || mod === "LAUNCH" || event?.kycRequired === true) &&
+      session.type === "SHAREHOLDER",
   );
   const kyc = kycResp?.data;
-  const { verifyOpen, kycFull, requireKyc, runPendingKycAction, closeVerify } = useKycGate(kyc);
+  // AGM actions only — this gate is the BVN sheet. Non-AGM events go through the NIN sheet below.
+  const { verifyOpen, need: bvnNeed, requireKyc, promptVerify, runPendingKycAction, closeVerify } =
+    useKycGate(kyc, mod === "AGM" ? event : undefined);
 
-  // No unverified user gets into an AGM action — not a proxy, not a vote, not an RSVP. Every
-  // path into one runs through requireKyc() below, and /agm/* keeps its own layout gate as the
-  // backstop for the routes reachable without passing through this page (e.g. /agm/live).
-  const agmNeedsKyc = mod === "AGM" && !kycFull;
+  // No AGM action happens before the event's identity check is met — not a proxy, not a vote,
+  // not an RSVP. Every path into one runs through requireKyc() below, and /agm/* keeps its own
+  // layout gate as the backstop for routes reachable without this page (e.g. /agm/live).
+  //
+  // What the check IS now depends on the event (lib/kyc-gate `identityNeededFor`): nothing when
+  // the organiser turned KYC off, BVN alone when they switched the selfie off, and someone Attend
+  // support verified counts as having done the selfie.
+  const agmNeedsKyc = mod === "AGM" && bvnNeed !== "none";
 
-  // NIN stands where BVN stands for an AGM, but for the other two attendee-facing modules —
-  // and it's only a gate for the RSVP, not identity verification. The backend check is two
-  // steps (NIN lookup, then a face match); only the face match sets `ninVerified`, and that
-  // flag is what lets the RSVP through. Not skippable: someone who can't pass it can't RSVP.
-  const needsNin = mod === "HACKATHON" || mod === "LAUNCH";
-  const ninContext = mod === "HACKATHON" ? "this challenge" : "this product launch";
+  // NIN stands where BVN stands for an AGM, but for every other event type — and it's only a
+  // gate for the RSVP, not identity verification. The backend check is two steps (NIN lookup,
+  // then a face match); only the face match sets `ninVerified`, and that flag is what lets the
+  // RSVP through. Not skippable: someone who can't pass it can't RSVP.
+  //
+  // Which events ask for it is the organiser's call now (`kycRequired`): a General Event can, an
+  // Innovation Challenge or Launch can opt out. An older backend without the field keeps the old
+  // rule (Innovation and Launch only).
+  const needsNin = mod !== "AGM" && identityNeededFor(event, kyc) === "nin";
+  const ninContext =
+    mod === "HACKATHON" ? "this challenge" : mod === "LAUNCH" ? "this product launch" : "this event";
 
   // A dynamic-param navigation (/events/a → /events/b) can reconcile this same component
   // instance rather than remounting it. Without this, a pending action queued on AGM A (its
@@ -253,8 +268,29 @@ function EventDetailInner({ params }: { params: Promise<{ id: string }> }) {
   function doRsvp() {
     setRsvpError(null);
     rsvp(undefined, {
-      onError: (err: any) =>
-        setRsvpError(err?.response?.data?.message || err?.message || "RSVP failed. Please try again."),
+      onError: async (err: any) => {
+        // The server re-checks identity on every RSVP and names the reason in `code` (read the
+        // code, never the message). When it disagrees with this screen, the screen was stale:
+        // refresh both the account and the event, then open the right sheet rather than show a
+        // dead-end error. The sheet replays the RSVP once the person is through.
+        const code: string | undefined = err?.response?.data?.code;
+        const refresh = () =>
+          Promise.all([
+            queryClient.invalidateQueries({ queryKey: kycKeys.status }),
+            queryClient.invalidateQueries({ queryKey: eventKeys.detail(id) }),
+          ]);
+        if (code === "IDENTITY_NOT_VERIFIED" || code === "LIVENESS_REQUIRED" || code === "LIVENESS_LOCKED") {
+          await refresh();
+          promptVerify(doRsvp);
+          return;
+        }
+        if (code === "NIN_NOT_VERIFIED") {
+          await refresh();
+          setNinOpen(true);
+          return;
+        }
+        setRsvpError(err?.response?.data?.message || err?.message || "RSVP failed. Please try again.");
+      },
     });
   }
 
@@ -1144,6 +1180,9 @@ function EventDetailInner({ params }: { params: Promise<{ id: string }> }) {
           // drops the pending action (closeVerify) and leaves the user exactly where they were.
           onClose={closeVerify}
           onVerified={runPendingKycAction}
+          eventId={id}
+          selfieRequired={eventWantsSelfie(event)}
+          livenessLocked={bvnNeed === "locked" || event?.livenessStatus === "LOCKED"}
         />
       )}
       {ninOpen && (

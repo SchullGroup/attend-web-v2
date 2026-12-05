@@ -16,8 +16,23 @@ export interface KycStepDetail {
   pendingReview: boolean;
 }
 
+/**
+ * Where the person stands on the liveness selfie (backend, 2026-12-04/05).
+ *   VERIFIED    passed the selfie, or Attend support verified them on a video call / in person
+ *   FAILED      has failed at least once, not locked yet
+ *   NOT_STARTED never tried
+ *   LOCKED      5 failures in a row; the selfie is refused (423) until support resets or verifies
+ */
+export type LivenessStatus = "VERIFIED" | "FAILED" | "NOT_STARTED" | "LOCKED";
+
 export interface KycStatusData {
   kycStatus: KycStatusValue;
+  /** Optional until the backend change is deployed everywhere. A support verification gives
+   *  `VERIFIED` here while `kycStatus` stays `BASIC_KYC`, so never read `kycStatus` alone to
+   *  decide whether an AGM still needs the selfie. */
+  livenessStatus?: LivenessStatus;
+  /** Out of 5. Back to 5 after a pass or a support reset. */
+  livenessAttemptsRemaining?: number;
   kycComplete: boolean;
   pendingOfficerReview: boolean;
   rejected: boolean;
@@ -122,6 +137,25 @@ export interface KycStep3Request {
   // Raw base64 JPEG (no data: prefix). The backend derives the BVN from the
   // authenticated KYC record, so it isn't sent here.
   selfieImage: string;
+  /** The AGM the selfie is for. Tells Attend support which meeting the person was trying to
+   *  join; an unknown id is ignored and never fails the selfie. */
+  eventId?: string;
+  /** Recorded with every attempt so support can see which build someone failed on. */
+  appVersion?: string;
 }
+
+// "Get help" (POST /participant/kyc/liveness/help): puts the person in Attend support's queue.
+// Safe to call again — within 24h it only moves `requestedAt`.
+export interface LivenessHelpRequest {
+  eventId?: string;
+  /** At most 500 characters. */
+  message?: string;
+}
+
+export interface LivenessHelpResult {
+  requestedAt: string;
+}
+
+export type LivenessHelpResponse = ApiResponse<LivenessHelpResult>;
 
 export type KycStatusResponse = ApiResponse<KycStatusData>;

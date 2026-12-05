@@ -1,4 +1,5 @@
 ﻿import { ApiResponse } from "./api";
+import type { LivenessStatus } from "./kyc";
 
 export interface EventBranding {
   logoUrl?: string | null;
@@ -53,6 +54,8 @@ export interface EventListItem {
   registered: boolean;
   /** True only once a real RSVP (`EventRegistration` row) exists. */
   hasRsvped?: boolean;
+  /** Whether this event asks for ID before RSVP. See `EventDetail.kycRequired`. */
+  kycRequired?: boolean;
   /**
    * How many people have RSVP'd. The detail response calls this `registeredCount`; the LIST
    * response calls it `rsvpCount`.
@@ -116,6 +119,23 @@ export interface EventDetail {
   isShareholder?: boolean;
   /** True only once a real RSVP (`EventRegistration` row) exists. */
   hasRsvped?: boolean;
+  /**
+   * Whether this event asks for ID before RSVP (backend, 2026-12-04). Organisers set it per
+   * event, so it decides the gate, not the event type:
+   *   false            nothing, just RSVP
+   *   true + AGM/EGM   verified BVN, plus the selfie unless `livenessRequired` is false
+   *   true + any other verified NIN
+   * Optional only until that backend change is deployed: `undefined` means an older backend, and
+   * the app falls back to the old by-type rules (see lib/kyc-gate `identityNeededFor`).
+   */
+  kycRequired?: boolean;
+  /** AGM/EGM only (null otherwise). False when the organiser switched the selfie off for this
+   *  AGM, or when `kycRequired` is false. */
+  livenessRequired?: boolean | null;
+  /** AGM/EGM only. Already passed for THIS event: their own selfie, or Attend support. */
+  livenessSatisfied?: boolean | null;
+  /** AGM/EGM only. LOCKED means don't open the camera: offer Get help instead. */
+  livenessStatus?: LivenessStatus | null;
   agmProxyEnabled: boolean;
   speakers?: SpeakerItem[];
   agenda?: AgendaItemDetail[];
