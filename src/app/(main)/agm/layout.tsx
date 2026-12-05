@@ -5,7 +5,7 @@ import { useSession } from "@/hooks/useSession";
 import { useGetKycStatus } from "@/api/kyc/hooks";
 import { useGetEvent } from "@/api/events/hooks";
 import Link from "next/link";
-import { isKycFull } from "@/lib/kyc-gate";
+import { isKycFull, identityNeededFor, eventWantsSelfie } from "@/lib/kyc-gate";
 import { VerifyIdentitySheet } from "@/components/attend/VerifyIdentitySheet";
 
 // KYC used to be a WALL here: this layout replaced the whole `/agm` subtree with an "Identity
@@ -71,25 +71,60 @@ export default function AgmLayout({ children }: { children: React.ReactNode }) {
   // /agm/live link skipped that, so a non-shareholder could walk in, see the resolutions and
   // vote (reported 2026-10-15). Same signal the event page uses: hasRsvped (see below). Read from the URL in an effect (not useSearchParams, which
   // would force a Suspense boundary around every /agm page).
+  //
+  // The pre-vote and proxy routes read it too (2026-12-05): what counts as verified now depends
+  // on the AGM (see `identityNeeded` below), so the gate has to know which one.
+  const routeNamesEvent = pathname === LIVE_ROUTE || DIALOG_ROUTES.includes(pathname);
   // null until read from the URL; "" means the link carries no eventId at all.
   const [liveEventId, setLiveEventId] = useState<string | null>(null);
   useEffect(() => {
     setLiveEventId(
-      pathname === LIVE_ROUTE ? new URLSearchParams(window.location.search).get("eventId") ?? "" : "",
+      routeNamesEvent ? new URLSearchParams(window.location.search).get("eventId") ?? "" : "",
     );
-  }, [pathname]);
+  }, [pathname, routeNamesEvent]);
   const { data: liveEventResp, isError: liveEventError } = useGetEvent(
     liveEventId ?? "",
-    pathname === LIVE_ROUTE && !isGuest && session.type === "SHAREHOLDER",
+    routeNamesEvent && !isGuest && session.type === "SHAREHOLDER",
   );
   const liveEvent = liveEventResp?.data;
   // hasRsvped only. `registered` means "RSVP'd OR on the register" (backend, 2026-10-15), so
   // falling back to it let a shareholder who never RSVP'd through.
   const notRsvped = !!liveEvent && !liveEvent.hasRsvped;
 
+  // What this event still needs from the person (lib/kyc-gate `identityNeededFor`). It used to be
+  // FULL_KYC everywhere, which locked out people whose AGM has the selfie switched off and people
+  // Attend support verified — both stay BASIC_KYC. It also asked for a BVN at the door of a
+  // Launch or General live room, an event that never needed one.
+  //
+  // Now the event's own setting decides, for every event type: KYC switched off means the live
+  // room isn't gated at all, and an RSVP that already passed the check isn't asked again.
+  //
+  // A NIN need is left to the RSVP: the live room already holds anyone who hasn't RSVP'd
+  // (`notRsvped` below), and RSVPing is where the NIN sheet runs. This layout's sheet is the BVN
+  // one, so it never opens for a NIN.
+  //
+  // An older backend without `kycRequired`, or a link without an event, keeps the old FULL_KYC
+  // rule — there's no organiser setting to follow there.
+  const kycData = kycResp?.data;
+  const followsEventSetting =
+    !!liveEvent && liveEvent.kycRequired !== undefined && liveEvent.kycRequired !== null;
+  const identityNeeded = (() => {
+    if (liveEvent && (followsEventSetting || liveEvent.eventType === "AGM_EGM")) {
+      const need = identityNeededFor(liveEvent, kycData);
+      return need === "nin" ? "none" : need;
+    }
+    return isKycFull(kycData) ? "none" : "bvn";
+  })();
+
+  // Don't decide before the event has loaded when the route names one: deciding without it
+  // applies the old rule, and the sheet's open latch below would then stay open for someone this
+  // AGM doesn't need it from. A failed event load falls through to the old rule (fails closed).
+  const eventPending =
+    routeNamesEvent && liveEventId !== "" && (liveEventId === null || (!liveEvent && !liveEventError));
+
   // `!!kycResp`, never `isLoading`. A disabled React Query reports `isLoading: false` while
   // knowing nothing at all, so it can't tell "no answer yet" from "answered".
-  const blocked = gated && !isGuest && !!kycResp && !isKycFull(kycResp.data);
+  const blocked = gated && !isGuest && !!kycResp && !eventPending && identityNeeded !== "none";
 
   // An open LATCH, not derived state. If the sheet's visibility were computed straight from
   // `blocked`, then the instant the final step lands and the status flips to FULL_KYC the sheet
@@ -217,6 +252,9 @@ export default function AgmLayout({ children }: { children: React.ReactNode }) {
           onDismiss={leave}
           onVerified={() => setOpen(false)}
           dismissLabel="Back to AGMs"
+          eventId={liveEventId || undefined}
+          selfieRequired={eventWantsSelfie(liveEvent)}
+          livenessLocked={identityNeeded === "locked"}
         />
       )}
     </>
