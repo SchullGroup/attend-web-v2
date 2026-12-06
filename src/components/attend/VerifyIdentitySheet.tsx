@@ -48,7 +48,11 @@ import { KycStatusNotice } from "./KycStatusNotice";
 // "locked" and "help-sent" are the liveness escape route (backend, 2026-12-05): after 5 failed
 // selfies in a row the backend refuses the selfie, and the person asks Attend support for help
 // instead. Support verifies them on a video call or in person. BVN mode only.
-type Stage = "id" | "face" | "done" | "review" | "locked" | "help-sent";
+// "help" is the Get help form reached from the face step (a note for support, then send).
+type Stage = "id" | "face" | "done" | "review" | "locked" | "help" | "help-sent";
+
+// The backend caps the Get help note at 500 characters.
+const HELP_NOTE_MAX = 500;
 type Mode = "bvn" | "nin";
 
 // The capture is downscaled before encoding — a modern phone camera is 8-12MP, which is a
@@ -147,6 +151,8 @@ export function VerifyIdentitySheet({
   // Set after a selfie fails, so the face stage can offer Get help without waiting for the lock.
   const [selfieFailed, setSelfieFailed] = useState(false);
   const [helpRequestedAt, setHelpRequestedAt] = useState<string | null>(null);
+  // Optional note for Attend support ("camera won't focus"). Shown to them in their queue.
+  const [helpNote, setHelpNote] = useState("");
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -476,7 +482,8 @@ export function VerifyIdentitySheet({
     stopCamera();
     setCapturing(false);
     setErrorMsg(null);
-    requestHelp(withEvent && eventId ? { eventId } : {}, {
+    const note = helpNote.trim().slice(0, HELP_NOTE_MAX);
+    requestHelp({ ...(withEvent && eventId ? { eventId } : {}), ...(note ? { message: note } : {}) }, {
       onSuccess: (res) => {
         setHelpRequestedAt(res?.data?.requestedAt ?? null);
         setStage("help-sent");
@@ -566,6 +573,74 @@ export function VerifyIdentitySheet({
     );
   }
 
+  // The optional note for support, shared by the locked screen and the Get help form.
+  const helpNoteField = (
+    <div className="w-full text-left">
+      <label htmlFor="helpNote" className="mb-1.5 block text-xs font-medium text-foreground/70">
+        Tell support what&apos;s going wrong (optional)
+      </label>
+      <textarea
+        id="helpNote"
+        value={helpNote}
+        onChange={(e) => {
+          // Don't let a status refresh pull the stage out from under a half-written note.
+          userStartedTyping.current = true;
+          setHelpNote(e.target.value.slice(0, HELP_NOTE_MAX));
+        }}
+        rows={3}
+        maxLength={HELP_NOTE_MAX}
+        placeholder="e.g. My camera won't focus"
+        className="w-full rounded-xl border border-transparent bg-foreground/4 p-3 text-sm tracking-[-0.14px] text-foreground outline-none transition-colors placeholder:text-foreground/40 focus:border-primary focus:bg-white"
+      />
+      {helpNote.length > HELP_NOTE_MAX - 50 && (
+        <p className="mt-1 text-right text-[11px] text-foreground/50">
+          {helpNote.length}/{HELP_NOTE_MAX}
+        </p>
+      )}
+    </div>
+  );
+
+  // ── Get help form, reached from the face step ───────────────────────────────
+  //
+  // Not locked yet, so "Back" returns to the camera: the person can still try again.
+  if (stage === "help") {
+    return (
+      <Dialog open={open} onClose={dismiss} className="max-w-[380px]">
+        <div className="flex flex-col items-center gap-4 py-2 text-center">
+          <LifeBuoy className="h-12 w-12 text-primary" />
+          <div>
+            <h2 className="text-lg font-semibold tracking-[-0.4px] text-foreground">
+              Get help from Attend support
+            </h2>
+            <p className="mt-1.5 text-sm leading-relaxed tracking-[-0.14px] text-foreground/60">
+              Support will contact you to verify you on a video call or in person.
+            </p>
+          </div>
+          {helpNoteField}
+          {errorMsg && (
+            <div className="w-full rounded-lg border border-red-200 bg-red-50 p-3 text-left text-sm text-red-600">
+              {errorMsg}
+            </div>
+          )}
+          <Button fullWidth size="lg" loading={helpPending} onClick={() => askForHelp()}>
+            Send request
+          </Button>
+          <Button
+            fullWidth
+            size="lg"
+            variant="outline"
+            onClick={() => {
+              setErrorMsg(null);
+              setStage("face");
+            }}
+          >
+            Back to the camera
+          </Button>
+        </div>
+      </Dialog>
+    );
+  }
+
   // ── Selfie locked: 5 failures in a row ──────────────────────────────────────
   //
   // The backend refuses the selfie now (423) without even calling the provider, so the camera is
@@ -584,6 +659,7 @@ export function VerifyIdentitySheet({
               {LOCKED_COPY}
             </p>
           </div>
+          {helpNoteField}
           {errorMsg && (
             <div className="w-full rounded-lg border border-red-200 bg-red-50 p-3 text-left text-sm text-red-600">
               {errorMsg}
@@ -792,12 +868,17 @@ export function VerifyIdentitySheet({
               )}
               <button
                 type="button"
-                onClick={() => askForHelp()}
-                disabled={helpPending}
-                className="inline-flex items-center gap-1 text-xs font-medium text-white underline-offset-2 hover:underline disabled:opacity-60"
+                // Opens the Get help form (note + send) rather than sending straight away.
+                onClick={() => {
+                  stopCamera();
+                  setCapturing(false);
+                  setErrorMsg(null);
+                  setStage("help");
+                }}
+                className="inline-flex items-center gap-1 text-xs font-medium text-white underline-offset-2 hover:underline"
               >
                 <LifeBuoy className="h-3.5 w-3.5" />
-                {helpPending ? "Sending…" : "Can't get past this? Get help"}
+                Can&apos;t get past this? Get help
               </button>
             </div>
           )}
