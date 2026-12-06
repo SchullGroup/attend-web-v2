@@ -299,6 +299,8 @@ export function VerifyIdentitySheet({
       }
       setCapturing(true);
     } catch {
+      // A camera that won't open is one of the main reasons someone needs support at all.
+      setSelfieFailed(true);
       setErrorMsg("We couldn't access your camera. Please allow camera access and try again.");
     }
   }
@@ -440,6 +442,9 @@ export function VerifyIdentitySheet({
             doStep3();
             return;
           }
+          // The face didn't match the BVN photo. This check runs before step 3 and doesn't count
+          // toward the lock, so without this flag the most common failure never offered Get help.
+          setSelfieFailed(true);
           setErrorMsg(
             res?.data?.message || "Face match failed. Please ensure good lighting and a clear photo."
           );
@@ -458,6 +463,7 @@ export function VerifyIdentitySheet({
             doStep3();
             return;
           }
+          setSelfieFailed(true);
           setErrorMsg(msg || "We couldn't verify your photo. Please try again.");
           setSubmitting(false);
         },
@@ -775,7 +781,9 @@ export function VerifyIdentitySheet({
               lock and support doesn't handle them, so NIN mode shows neither. */}
           {!isNin && selfieFailed && !submitting && (
             <div className="mt-3 flex flex-col items-center gap-1.5">
-              {typeof kyc?.livenessAttemptsRemaining === "number" && (
+              {/* Only once one has been used: a BVN face-match failure doesn't count, and "5
+                  attempts left" straight after a failure reads like a bug. */}
+              {typeof kyc?.livenessAttemptsRemaining === "number" && kyc.livenessAttemptsRemaining < 5 && (
                 <p className="text-xs text-amber-300">
                   {kyc.livenessAttemptsRemaining === 1
                     ? "1 attempt left"
