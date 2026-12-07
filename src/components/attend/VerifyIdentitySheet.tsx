@@ -304,10 +304,21 @@ export function VerifyIdentitySheet({
         await videoRef.current.play().catch(() => {});
       }
       setCapturing(true);
-    } catch {
+    } catch (err: any) {
       // A camera that won't open is one of the main reasons someone needs support at all.
       setSelfieFailed(true);
-      setErrorMsg("We couldn't access your camera. Please allow camera access and try again.");
+      // The browser says why; the fix is different for each, so say which. "Please allow camera
+      // access" for all of them sent people who'd already allowed it looking for a setting.
+      const name: string | undefined = err?.name;
+      if (name === "NotAllowedError" || name === "SecurityError") {
+        setErrorMsg("Camera access is blocked. Allow it from the camera icon in your address bar, then try again.");
+      } else if (name === "NotReadableError" || name === "AbortError") {
+        setErrorMsg("Your camera is being used by another app (like Zoom or Teams). Close it and try again.");
+      } else if (name === "NotFoundError" || name === "OverconstrainedError" || !navigator.mediaDevices) {
+        setErrorMsg("We couldn't find a camera on this device. Tap Get help below.");
+      } else {
+        setErrorMsg("We couldn't access your camera. Please allow camera access and try again.");
+      }
     }
   }
 
