@@ -15,6 +15,7 @@ import {
   useRevokeProxy,
 } from "@/api/agm/hooks";
 import { useGetEvent } from "@/api/events/hooks";
+import { proxyLockedMessage } from "@/lib/proxy-lock";
 
 type ProxyType = "chairman" | "named";
 const CHAIRMAN_NAME = "Chairman of the Meeting";
@@ -60,6 +61,8 @@ export function ProxySheet({
   const [copied, setCopied] = useState(false);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const [justRevoked, setJustRevoked] = useState(false);
+  // Set when a revoke is refused because the proxy is locked (the Chairman has voted for them).
+  const [lockedNow, setLockedNow] = useState<string | null>(null);
 
   const { data: existingProxy } = useGetProxy(eventId);
   const { mutate: assignProxy, isPending } = useAssignProxy(eventId);
@@ -82,6 +85,13 @@ export function ProxySheet({
    * standing between a shareholder and two live proxy codes for the same meeting.
    */
   const existing = existingProxy?.data;
+  // Locked once registrar staff have recorded a vote for this proxy: it can't be changed or
+  // revoked, so Revoke goes away and the backend's message takes its place.
+  const proxyLocked = !!existing?.locked || !!lockedNow;
+  const proxyLockedText =
+    lockedNow ||
+    existing?.lockedMessage ||
+    "Your proxy has already voted for you, so the appointment can no longer be changed or revoked.";
   // Backend-supplied legal copy (added 2026-08-18) — read from whichever response has it:
   // freshly assigned (POST) takes priority, falling back to the existing appointment (GET).
   // Not hardcoded here on purpose — this is legal text and the backend owns the wording.
@@ -130,6 +140,12 @@ export function ProxySheet({
       },
       onError: (err: any) => {
         setConfirmRevoke(false);
+        // Locked: say so and take the button away, rather than a vague "couldn't revoke".
+        const lockedMsg = proxyLockedMessage(err);
+        if (lockedMsg) {
+          setLockedNow(lockedMsg);
+          return;
+        }
         const msg = err?.response?.data?.message;
         setErrorMsg(
           msg && !msg.includes("Something went wrong")
@@ -344,8 +360,9 @@ export function ProxySheet({
             )}
 
             <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-              You can only have one proxy for this meeting. To appoint someone else, revoke this
-              appointment first — the code above stops working the moment you do.
+              {proxyLocked
+                ? proxyLockedText
+                : "You can only have one proxy for this meeting. To appoint someone else, revoke this appointment first — the code above stops working the moment you do."}
             </div>
 
             {disclaimer && (
@@ -354,7 +371,7 @@ export function ProxySheet({
               </div>
             )}
 
-            {confirmRevoke ? (
+            {confirmRevoke && !proxyLocked ? (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 p-3">
                 <p className="text-xs font-medium text-red-800">
                   Revoke {existing?.proxyName || "this proxy"}? Their code stops working immediately.
@@ -385,14 +402,16 @@ export function ProxySheet({
                 <Button type="button" variant="outline" onClick={() => router.push("/agm/proxy-history")}>
                   Proxy history
                 </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => setConfirmRevoke(true)}
-                  className="border-red-200 bg-white text-red-700 hover:bg-red-800/5 hover:text-red-800"
-                >
-                  Revoke proxy
-                </Button>
+                {!proxyLocked && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setConfirmRevoke(true)}
+                    className="border-red-200 bg-white text-red-700 hover:bg-red-800/5 hover:text-red-800"
+                  >
+                    Revoke proxy
+                  </Button>
+                )}
               </div>
             )}
           </div>

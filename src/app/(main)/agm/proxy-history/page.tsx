@@ -10,6 +10,7 @@ import { AgmHero, AgmSubNav } from "@/components/attend/AgmSubNav";
 import { formatDate, cn } from "@/lib/utils";
 import { ProxyCastVotes } from "@/components/attend/ProxyCastVotes";
 import { ProxyHistoryItem } from "@/types";
+import { isProxyVote, proxyLockedMessage } from "@/lib/proxy-lock";
 
 // Re-skinned to the figma-redesign flat design (hub layout: AgmHero + AgmSubNav).
 // OUR logic is preserved wholesale: per-row expand to reveal what the proxy actually
@@ -84,12 +85,15 @@ function ProxyHistoryItemRow({ p }: { p: ProxyHistoryItem }) {
   const [expanded, setExpanded] = useState(false);
   const { mutate: revoke, isPending: revoking } = useRevokeProxy(p.eventId);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // Set when a revoke is refused because the Chairman has voted for this proxy (409
+  // PROXY_HAS_VOTED). The history payload may not carry the lock, so the refusal is the signal.
+  const [lockedNow, setLockedNow] = useState<string | null>(null);
 
   // The proxy-history payload carries no vote outcomes — the only source of what a proxy
   // actually cast is the shareholder's vote receipt. Fetch it lazily, only once this row
   // is expanded, and pull out the castByProxy rows.
   const { data: receiptResp, isLoading: receiptLoading } = useGetVoteReceipt(p.eventId, expanded);
-  const proxyVotes = (receiptResp?.data?.votes ?? []).filter((v) => v.castByProxy);
+  const proxyVotes = (receiptResp?.data?.votes ?? []).filter(isProxyVote);
 
   const isRevoked = p.status?.toUpperCase() === "REVOKED";
   const isEnded = p.eventStatus?.toUpperCase() === "ENDED";
@@ -97,7 +101,9 @@ function ProxyHistoryItemRow({ p }: { p: ProxyHistoryItem }) {
   // mid-meeting would strip the proxy's authority while voting may already be underway.
   // Same cutoff as appointment (see agm/proxy/page.tsx): blocked at LIVE and ENDED alike.
   const isLive = p.eventStatus?.toUpperCase() === "LIVE";
-  const showRevoke = !isRevoked && !isEnded && !isLive;
+  const isLocked = !!p.locked || !!lockedNow;
+  const showRevoke = !isRevoked && !isEnded && !isLive && !isLocked;
+  const lockedText = lockedNow || p.lockedMessage || null;
 
   // The downloadable record of what a proxy voted lives on the vote-receipt page — it
   // owns the document and its PDF export. Rather than rebuild that document here from
@@ -112,6 +118,11 @@ function ProxyHistoryItemRow({ p }: { p: ProxyHistoryItem }) {
         router.refresh();
       },
       onError: (err: any) => {
+        const locked = proxyLockedMessage(err);
+        if (locked) {
+          setLockedNow(locked);
+          return;
+        }
         const msg = err?.response?.data?.message;
         // Generic on purpose — see the matching note in PreVoteSheet. The old text claimed the
         // revoke endpoint didn't exist, which stopped being true once the backend built it.
@@ -129,6 +140,12 @@ function ProxyHistoryItemRow({ p }: { p: ProxyHistoryItem }) {
       {errorMsg && (
         <div className="rounded-xl border border-red-200 bg-red-50 p-2.5 text-xs text-red-600">
           {errorMsg}
+        </div>
+      )}
+      {isLocked && !isRevoked && !isEnded && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800">
+          {lockedText ||
+            "Your proxy has already voted for you, so the appointment can no longer be changed or revoked."}
         </div>
       )}
 
