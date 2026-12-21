@@ -11,6 +11,7 @@ import { useGetVoteReceipt, useGetProxy, useRevokeProxy } from "@/api/agm/hooks"
 import { useGetEvent } from "@/api/events/hooks";
 import { Dialog, DialogHeader } from "@/components/ui/Dialog";
 import { formatDate } from "@/lib/utils";
+import { isProxyVote, proxyLockedMessage } from "@/lib/proxy-lock";
 
 // Re-skinned to the figma-redesign flat design. OUR logic is preserved wholesale:
 //   • PDF export stays a DOM snapshot via downloadNodeAsPdf (html2canvas-pro), NOT
@@ -40,6 +41,8 @@ export function ReceiptSheet({
   const [copied, setCopied] = useState(false);
   const [revokeError, setRevokeError] = useState<string | null>(null);
   const [revokeSuccess, setRevokeSuccess] = useState(false);
+  // Set when a revoke is refused because the proxy is locked; shown until the proxy query says so.
+  const [lockedNow, setLockedNow] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   const docRef = useRef<HTMLDivElement>(null);
@@ -64,6 +67,14 @@ export function ReceiptSheet({
         router.refresh();
       },
       onError: (err: any) => {
+        // The Chairman has voted for them: the backend refuses, and says why. Show that, and
+        // remember it so the button goes away even before the proxy query refreshes.
+        const lockedMsg = proxyLockedMessage(err);
+        if (lockedMsg) {
+          setLockedNow(lockedMsg);
+          setRevokeError(null);
+          return;
+        }
         const msg = err?.response?.data?.message;
         setRevokeError(
           msg && !msg.includes("Something went wrong")
@@ -106,23 +117,45 @@ export function ReceiptSheet({
     return <NoReceipt open={isOpen} onClose={onClose} />;
   }
 
+  // Meeting order, when the backend gives it (2026-12-19): the receipt now mixes votes cast by
+  // the holder, a proxy and registrar staff, so list position is no longer the resolution's
+  // number. Candidate rows of one poll share an `order`, so they read "Resolution 3 — Mr A",
+  // "Resolution 3 — Mr B". Only when EVERY row has one — mixing the two would number rows twice.
+  const hasOrder = combinedVotes.length > 0 && combinedVotes.every((v: any) => typeof v.order === "number");
+  const ordered = hasOrder
+    ? [...combinedVotes].sort((a: any, b: any) => a.order - b.order)
+    : combinedVotes;
+
+  // The time the backend gives is the latest recorded vote. Without it (older backend) keep the
+  // first vote's time, as before.
+  const firstTime = combinedVotes[0]?.recordedAt || combinedVotes[0]?.votedAt;
+  const timeOfVote = receipt.lastRecordedAt || firstTime;
+
   const view = {
     reference: data?.referenceId ?? "—",
     meeting: receipt.eventTitle,
-    date: combinedVotes[0]?.votedAt ? formatDate(combinedVotes[0].votedAt) : "—",
-    resolutions: combinedVotes.map((v: any, i) => {
+    date: timeOfVote ? formatDate(timeOfVote) : "—",
+    // The backend's own wording: "By you", "By your proxy, The Chairman", "By you and your
+    // proxy, The Chairman". It was a hard-coded "Attend app", wrong for any vote staff entered.
+    castVia: receipt.castViaLabel || "Attend app",
+    resolutions: ordered.map((v: any, i) => {
       const isPre = !!v.preVote || !!v.isPreVote || !!v.earlyVote || !!v.early || preVotesList.includes(v);
       return {
-        num: i + 1,
+        num: hasOrder ? (v.order as number) : i + 1,
         title: v.resolutionTitle,
         vote: voteLabel(v.choice),
         isPre,
-        castByProxy: !!v.castByProxy,
+        castByProxy: isProxyVote(v),
         proxyName: v.proxyName as string | undefined,
-        nomineeName: v.nomineeName as string | undefined,
+        nomineeName: (v.nomineeName ?? v.candidateName) as string | undefined,
       };
     }),
   };
+
+  // Locked once staff have recorded a vote for the proxy. Either the proxy query says so, or a
+  // revoke was just refused for that reason.
+  const proxyLocked = !!proxy?.locked || !!lockedNow;
+  const proxyLockedText = lockedNow || proxy?.lockedMessage || null;
 
   function copy() {
     navigator.clipboard.writeText(view.reference);
@@ -201,9 +234,10 @@ export function ReceiptSheet({
             {/* Two-column row per Figma: time on the left, channel on the right. */}
             <div className="grid grid-cols-2 gap-3 py-4">
               <Row label="Time of vote" value={view.date} />
-              <div className="text-right">
+              <div className="min-w-0 text-right">
                 <p className="text-xs text-foreground/60">Cast via</p>
-                <p className="mt-0.5 text-sm font-medium tracking-[-0.14px] text-foreground">Attend app</p>
+                {/* Wraps, not truncates: "By you and your proxy, The Chairman" is long. */}
+                <p className="mt-0.5 break-words text-sm font-medium tracking-[-0.14px] text-foreground">{view.castVia}</p>
               </div>
             </div>
             <hr className="border-foreground/6" />
@@ -272,18 +306,28 @@ export function ReceiptSheet({
             <div className="flex flex-col gap-3">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-xl font-medium tracking-[-0.6px] text-foreground">Appointed proxy</h2>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={handleRevoke}
-                  loading={revoking}
-                  data-pdf-hide
-                  className="border-red-200 bg-white text-red-700 hover:bg-red-50 hover:text-red-800"
-                >
-                  Revoke proxy
-                </Button>
+                {/* No Revoke once the proxy is locked: the backend would refuse it. */}
+                {!proxyLocked && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleRevoke}
+                    loading={revoking}
+                    data-pdf-hide
+                    className="border-red-200 bg-white text-red-700 hover:bg-red-50 hover:text-red-800"
+                  >
+                    Revoke proxy
+                  </Button>
+                )}
               </div>
+
+              {proxyLocked && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-800">
+                  {proxyLockedText ||
+                    "Your proxy has already voted for you, so the appointment can no longer be changed or revoked."}
+                </div>
+              )}
 
               {revokeError && (
                 <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-600">

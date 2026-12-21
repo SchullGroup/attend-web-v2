@@ -95,6 +95,18 @@ export interface ProxyData {
   proxyQrCode?: string;
   /** Legal disclaimer text (added 2026-08-18) ΓÇö backend-supplied, show verbatim. */
   disclaimer?: string;
+  /**
+   * CHAIRMAN or NAMED (backend, 2026-12-19). A Chairman proxy has no `proxyCode` / `proxyQrCode`:
+   * the Chairman doesn't sign in, registrar staff record his votes.
+   */
+  proxyType?: "CHAIRMAN" | "NAMED";
+  /**
+   * True once registrar staff have recorded a counted vote for an app/website proxy to the
+   * Chairman. A locked proxy can't be changed or revoked (409 PROXY_HAS_VOTED): hide Revoke
+   * and show `lockedMessage` instead.
+   */
+  locked?: boolean;
+  lockedMessage?: string | null;
   /** Set when a POST overwrote an existing appointment instead of creating a new one. */
   replaced?: boolean;
   previousProxyName?: string;
@@ -131,6 +143,10 @@ export interface ProxyHistoryItem {
   sharesRepresented?: number;
   proxyCode?: string;
   proxyQrCode?: string;
+  /** Same lock as `ProxyData` — only read if the history payload carries it; a 409 on revoke
+   *  is handled either way. */
+  locked?: boolean;
+  lockedMessage?: string | null;
   /** Legal disclaimer text (added 2026-08-18) ΓÇö backend-supplied, show verbatim. */
   disclaimer?: string;
   directions?: {
@@ -174,6 +190,16 @@ export interface VoteReceiptItem {
   castByProxy?: boolean;
   /** Name of the proxy who cast the vote. Only present when castByProxy is true. */
   proxyName?: string;
+  // Added by the backend 2026-12-19, when the receipt began including votes the Chairman cast
+  // for the shareholder. All optional: an older backend sends none of them.
+  /** Meeting order of the resolution. Candidate rows of one poll share it. */
+  order?: number;
+  /** When it was recorded; for a changed vote, the latest change. */
+  recordedAt?: string;
+  castBy?: "HOLDER" | "PROXY";
+  proxyType?: "CHAIRMAN" | "NAMED";
+  /** APP = the app or the attendee website; REGISTRAR = entered by staff. */
+  channel?: "APP" | "REGISTRAR";
 }
 
 export interface VoteReceiptData {
@@ -181,6 +207,11 @@ export interface VoteReceiptData {
   eventTitle: string;
   totalVotes: number;
   votes: VoteReceiptItem[];
+  /** "Time of vote": the latest `recordedAt`. Null when nothing is recorded. */
+  lastRecordedAt?: string | null;
+  castBy?: "HOLDER" | "PROXY" | "MIXED" | null;
+  /** Ready to show: "By you", "By your proxy, The Chairman", "By you and your proxy, …". */
+  castViaLabel?: string | null;
 }
 
 export interface EventQuestion {

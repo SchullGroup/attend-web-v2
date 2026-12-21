@@ -1,6 +1,7 @@
 import { UserCheck } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { VoteReceiptItem } from "@/types";
+import { isProxyVote } from "@/lib/proxy-lock";
 
 // "What your proxy voted." The only source of a proxy's actual choices is the
 // shareholder's own vote receipt — each item flags castByProxy + proxyName (§10).
@@ -16,7 +17,7 @@ export function ProxyCastVotes({
   proxyName?: string;
   className?: string;
 }) {
-  const cast = votes.filter((v) => v.castByProxy);
+  const cast = votes.filter(isProxyVote);
   if (cast.length === 0) return null;
 
   const name = proxyName || cast.find((v) => v.proxyName)?.proxyName || "your proxy";

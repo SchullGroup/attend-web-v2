@@ -164,5 +164,12 @@ export const useRevokeProxy = (eventId?: string) => {
       queryClient.invalidateQueries({ queryKey: ["agm"] });
       queryClient.invalidateQueries({ queryKey: ["events"] });
     },
+    // A refused revoke usually means this screen is stale (the proxy has since been locked), so
+    // refresh what it was built from rather than leave a button that will fail again.
+    onError: (_err, variables) => {
+      const targetId = variables || eventId;
+      if (targetId) queryClient.invalidateQueries({ queryKey: agmKeys.proxy(targetId) });
+      queryClient.invalidateQueries({ queryKey: ["agm", "proxy-history"] });
+    },
   });
 };
